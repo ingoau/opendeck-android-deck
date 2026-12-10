@@ -4,7 +4,7 @@ Turn an Android device into a stream controller for [OpenDeck](https://github.co
 
 - **No browser, no camera, no codes to type.** A small native app shows the key grid.
 - **USB or Wi-Fi.** Plug the device in once and it pairs itself. After that it also connects over Wi-Fi, finding your computer with mDNS. When both are available it uses USB.
-- **Works on old hardware.** The app runs on Android 5.0 (API 21) and newer, on any CPU. It's a 17 KB APK with no dependencies.
+- **Works on old hardware.** The app runs on Android 5.0 (API 21) and newer, on any CPU. It's a 20 KB APK with no dependencies.
 - **Plug and play.** The OpenDeck plugin sets up `adb reverse` for every connected USB device. The device appears in OpenDeck when the app connects and disappears when it's unplugged. The app opens on boot.
 
 The grid is 5 × 3 keys in landscape.
