@@ -2,20 +2,28 @@
 // stream controllers. No dependencies; needs Node.js 22+ (for the global WebSocket).
 //
 // OpenDeck <-> plugin: OpenAction WebSocket protocol.
-// Plugin <-> app: newline-delimited JSON over TCP on 127.0.0.1:PORT. The app reaches
-// it over USB through `adb reverse`, which this plugin keeps set up automatically.
+// Plugin <-> app: newline-delimited JSON over TCP on PORT.
+//   - USB: the app connects to 127.0.0.1 on the device, forwarded here by `adb reverse`
+//     (kept set up automatically). Loopback connections are trusted, and are used to
+//     hand the app a pairing secret plus this computer's addresses.
+//   - Network: the app connects over the LAN and must answer an HMAC challenge with
+//     that secret. The plugin also advertises itself over mDNS (_androiddeck._tcp).
 
 "use strict";
 
 const net = require("node:net");
-const { execFile } = require("node:child_process");
+const os = require("node:os");
+const crypto = require("node:crypto");
+const { execFile, spawn } = require("node:child_process");
 
 const PORT = Number(process.env.ANDROID_DECK_PORT) || 28660;
-const HOST = process.env.ANDROID_DECK_HOST || "127.0.0.1";
+const NETWORK = process.env.ANDROID_DECK_NETWORK !== "0";
+const HOST = process.env.ANDROID_DECK_HOST || (NETWORK ? "0.0.0.0" : "127.0.0.1");
 const NAMESPACE = "AD";
 const ADB = process.env.ANDROID_DECK_ADB || "adb";
 const ADB_POLL_MS = 3000;
 const DEBUG = Boolean(process.env.ANDROID_DECK_DEBUG);
+const SERVICE_TYPE = "_androiddeck._tcp";
 
 const log = (...args) => console.log(new Date().toISOString(), ...args);
 
@@ -43,10 +51,15 @@ function sendToOpenDeck(message) {
 	else openDeckQueue.push(message);
 }
 
+// The pairing secret lives in OpenDeck's global settings for this plugin.
+let resolveSecret;
+const secret = new Promise((resolve) => (resolveSecret = resolve));
+
 ws.addEventListener("open", () => {
 	ws.send(JSON.stringify({ event: args.registerEvent, uuid: args.pluginUUID }));
 	openDeckReady = true;
 	for (const message of openDeckQueue.splice(0)) ws.send(JSON.stringify(message));
+	sendToOpenDeck({ event: "getGlobalSettings", context: args.pluginUUID });
 	log("Connected to OpenDeck");
 });
 
@@ -57,6 +70,8 @@ ws.addEventListener("close", () => {
 
 ws.addEventListener("error", (e) => log("OpenDeck socket error:", e.message ?? e));
 
+let globalSettings = null;
+
 ws.addEventListener("message", (event) => {
 	let message;
 	try {
@@ -64,6 +79,19 @@ ws.addEventListener("message", (event) => {
 	} catch {
 		return;
 	}
+
+	if (message.event === "didReceiveGlobalSettings") {
+		if (globalSettings) return;
+		globalSettings = message.payload?.settings ?? {};
+		if (typeof globalSettings.secret !== "string" || globalSettings.secret.length < 32) {
+			globalSettings.secret = crypto.randomBytes(32).toString("hex");
+			sendToOpenDeck({ event: "setGlobalSettings", context: args.pluginUUID, payload: globalSettings });
+			log("Generated a new pairing secret");
+		}
+		resolveSecret(globalSettings.secret);
+		return;
+	}
+
 	const device = devices.get(message.device);
 	if (!device) return;
 
@@ -98,8 +126,9 @@ function stripDataUri(image) {
 const devices = new Map();
 
 class Device {
-	constructor(socket, hello) {
+	constructor(socket, hello, transport) {
 		this.socket = socket;
+		this.transport = transport;
 		const rawId = String(hello.id || socket.remoteAddress || "unknown").replace(/[^A-Za-z0-9_-]/g, "");
 		this.id = `${NAMESPACE}-${rawId}`;
 		this.name = String(hello.name || "Android Deck").slice(0, 64);
@@ -128,11 +157,43 @@ function clamp(value, min, max, fallback) {
 	return Number.isInteger(n) ? Math.min(max, Math.max(min, n)) : fallback;
 }
 
+function isLoopback(address = "") {
+	return address === "::1" || address.startsWith("127.") || address.startsWith("::ffff:127.");
+}
+
+function hmac(key, nonce) {
+	return crypto.createHmac("sha256", key).update(nonce).digest("hex");
+}
+
+function safeEqual(a, b) {
+	const x = Buffer.from(String(a));
+	const y = Buffer.from(String(b));
+	return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+/** IPv4 addresses the app can try when it's off USB. */
+function lanAddresses() {
+	const result = [];
+	for (const addresses of Object.values(os.networkInterfaces())) {
+		for (const a of addresses ?? []) {
+			if (a.family === "IPv4" && !a.internal && !a.address.startsWith("169.254.")) result.push(a.address);
+		}
+	}
+	return result;
+}
+
 const server = net.createServer((socket) => {
 	socket.setNoDelay(true);
 	socket.setKeepAlive(true, 5000);
+	const trusted = isLoopback(socket.remoteAddress);
+	const nonce = crypto.randomBytes(16).toString("hex");
 	let device = null;
 	let buffer = "";
+
+	if (!trusted && !NETWORK) return socket.destroy();
+	// Unauthenticated sockets get a few seconds to say hello.
+	const helloTimer = setTimeout(() => socket.destroy(), 10000);
+	socket.write(JSON.stringify({ type: "challenge", nonce }) + "\n");
 
 	socket.on("data", (chunk) => {
 		buffer += chunk.toString("utf8");
@@ -148,14 +209,21 @@ const server = net.createServer((socket) => {
 			} catch {
 				continue;
 			}
-			handle(message);
+			handle(message).catch((e) => log("Error handling message:", e.message));
 		}
 	});
 
-	function handle(message) {
+	async function handle(message) {
 		if (message.type === "hello") {
 			if (device) return;
-			device = new Device(socket, message);
+			const key = await secret;
+			if (!trusted && !safeEqual(message.auth, hmac(key, nonce))) {
+				log(`Rejected unpaired connection from ${socket.remoteAddress}`);
+				socket.write(JSON.stringify({ type: "unpaired" }) + "\n");
+				return socket.end();
+			}
+			clearTimeout(helloTimer);
+			device = new Device(socket, message, trusted ? "USB" : `network ${socket.remoteAddress.replace(/^::ffff:/, "")}`);
 			const previous = devices.get(device.id);
 			if (previous) {
 				// Same device reconnecting: keep its cached state and drop the stale socket.
@@ -164,8 +232,11 @@ const server = net.createServer((socket) => {
 				previous.socket.destroy();
 			}
 			devices.set(device.id, device);
-			log(`Device connected: ${device.id} "${device.name}" ${device.columns}x${device.rows}`);
-			device.send({ type: "welcome", device: device.id });
+			log(`Device connected via ${device.transport}: ${device.id} "${device.name}" ${device.columns}x${device.rows}`);
+			if (trusted && NETWORK) {
+				device.send({ type: "pair", secret: key, port: PORT, hosts: lanAddresses(), name: os.hostname() });
+			}
+			device.send({ type: "welcome", device: device.id, transport: trusted ? "usb" : "network" });
 			for (const [pos, image] of device.images) device.send({ type: "image", pos, data: stripDataUri(image) });
 			if (device.brightness != null) device.send({ type: "brightness", value: device.brightness });
 			device.register();
@@ -180,6 +251,7 @@ const server = net.createServer((socket) => {
 	}
 
 	socket.on("close", () => {
+		clearTimeout(helloTimer);
 		if (device && devices.get(device.id) === device) {
 			devices.delete(device.id);
 			sendToOpenDeck({ event: "deregisterDevice", payload: device.id });
@@ -193,12 +265,35 @@ server.on("error", (e) => {
 	log(`Could not listen on ${HOST}:${PORT}: ${e.message}`);
 	process.exit(1);
 });
-server.listen(PORT, HOST, () => log(`Listening for Android Deck apps on ${HOST}:${PORT}`));
+server.listen(PORT, HOST, () => {
+	log(`Listening for Android Deck apps on ${HOST}:${PORT}${NETWORK ? ` (LAN: ${lanAddresses().join(", ") || "none"})` : ""}`);
+	if (NETWORK) advertise();
+});
 
-// Ping connected apps so dead USB links are noticed promptly.
+// Ping connected apps so dead links are noticed promptly.
 setInterval(() => {
 	for (const device of devices.values()) device.send({ type: "ping" });
 }, 5000);
+
+// ---- mDNS advertisement ----------------------------------------------------
+
+// Uses the OS's own mDNS publisher. The `read` keeps it tied to this process: when
+// we exit (even if killed), stdin closes and the publisher is stopped.
+function advertise() {
+	const name = `OpenDeck on ${os.hostname().replace(/\.local$/, "")}`.slice(0, 63);
+	const tools = {
+		darwin: ["dns-sd", ["-R", name, SERVICE_TYPE, "local", String(PORT)]],
+		linux: ["avahi-publish-service", [name, SERVICE_TYPE, String(PORT)]],
+	};
+	const tool = tools[process.platform];
+	if (!tool) return log("mDNS advertising isn't supported on this OS; the app will use the addresses it got over USB");
+	const quoted = [tool[0], ...tool[1]].map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(" ");
+	const child = spawn("sh", ["-c", `${quoted} >/dev/null 2>&1 & pid=$!; read _; kill $pid`], { stdio: ["pipe", "ignore", "ignore"] });
+	child.on("error", () => log(`Could not run ${tool[0]}; mDNS advertising disabled`));
+	child.on("exit", (code) => code && log(`${tool[0]} exited (${code}); mDNS advertising disabled`));
+	process.on("exit", () => child.stdin.end());
+	log(`Advertising "${name}" as ${SERVICE_TYPE}`);
+}
 
 // ---- adb reverse upkeep ----------------------------------------------------
 

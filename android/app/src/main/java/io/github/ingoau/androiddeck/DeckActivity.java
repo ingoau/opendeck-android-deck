@@ -29,6 +29,8 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -53,6 +55,8 @@ public class DeckActivity extends Activity {
     private volatile Socket socket;
     private volatile OutputStream out;
     private Thread worker;
+    private Pairing pairing;
+    private Discovery discovery;
     // One writer thread keeps key-down/key-up messages in order.
     private final ExecutorService sender = Executors.newSingleThreadExecutor();
 
@@ -60,6 +64,9 @@ public class DeckActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        pairing = new Pairing(this);
+        discovery = new Discovery(this);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -82,7 +89,11 @@ public class DeckActivity extends Activity {
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         root.addView(status, lp);
-        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> layoutKeys(r - l, b - t));
+        // Re-lay out the keys only when the size actually changes; doing it on every layout
+        // pass would request another layout and loop forever.
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol || b - t != ob - ot) root.post(() -> layoutKeys(r - l, b - t));
+        });
         setContentView(root);
         setStatus("Waiting for OpenDeck…");
     }
@@ -118,6 +129,7 @@ public class DeckActivity extends Activity {
         super.onResume();
         hideSystemUi();
         running = true;
+        if (pairing.isPaired()) discovery.start();
         worker = new Thread(this::connectLoop, "deck-connection");
         worker.start();
     }
@@ -125,6 +137,7 @@ public class DeckActivity extends Activity {
     @Override
     protected void onPause() {
         running = false;
+        discovery.stop();
         closeSocket();
         if (worker != null) worker.interrupt();
         super.onPause();
@@ -151,26 +164,21 @@ public class DeckActivity extends Activity {
 
     private void connectLoop() {
         while (running) {
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 3000);
-                s.setTcpNoDelay(true);
-                s.setSoTimeout(READ_TIMEOUT_MS);
-                socket = s;
-                out = s.getOutputStream();
-                send(hello());
-                BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8), 1 << 16);
-                String line;
-                while (running && (line = in.readLine()) != null) {
-                    handle(new JSONObject(line));
-                }
-            } catch (Exception e) {
-                if (running) Log.d(TAG, "connection: " + e);
-            } finally {
-                out = null;
-                socket = null;
+            // USB (adb reverse) first, then computers found via mDNS, then the last known addresses.
+            List<InetSocketAddress> candidates = new ArrayList<>();
+            candidates.add(new InetSocketAddress("127.0.0.1", PORT));
+            if (pairing.isPaired()) {
+                candidates.addAll(discovery.hosts());
+                candidates.addAll(pairing.knownHosts());
+            }
+            for (InetSocketAddress target : candidates) {
+                if (!running) break;
+                session(target);
             }
             if (!running) break;
-            setStatus("Waiting for OpenDeck…");
+            setStatus(pairing.isPaired()
+                    ? "Looking for OpenDeck on " + pairing.computerName() + "…"
+                    : "Waiting for OpenDeck… Connect over USB once to pair for Wi-Fi.");
             ui.post(this::dimKeys);
             try {
                 Thread.sleep(RETRY_MS);
@@ -180,8 +188,34 @@ public class DeckActivity extends Activity {
         }
     }
 
+    /** Runs one connection until it drops. Returns quietly if the host can't be reached. */
+    private void session(InetSocketAddress target) {
+        try (Socket s = new Socket()) {
+            InetSocketAddress address = target.isUnresolved()
+                    ? new InetSocketAddress(target.getHostString(), target.getPort())
+                    : target;
+            s.connect(address, target.getAddress() != null && target.getAddress().isLoopbackAddress() ? 1000 : 2000);
+            s.setTcpNoDelay(true);
+            s.setSoTimeout(READ_TIMEOUT_MS);
+            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8), 1 << 16);
+            JSONObject challenge = new JSONObject(in.readLine());
+            socket = s;
+            out = s.getOutputStream();
+            send(hello(pairing.answer(challenge.optString("nonce", null))));
+            String line;
+            while (running && (line = in.readLine()) != null) {
+                handle(new JSONObject(line));
+            }
+        } catch (Exception e) {
+            if (running) Log.d(TAG, "connection to " + target + ": " + e);
+        } finally {
+            out = null;
+            socket = null;
+        }
+    }
+
     @SuppressLint("HardwareIds")
-    private JSONObject hello() throws Exception {
+    private JSONObject hello(String auth) throws Exception {
         String id = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID);
         if (id == null) id = Build.MODEL;
         JSONObject o = new JSONObject();
@@ -191,6 +225,7 @@ public class DeckActivity extends Activity {
         o.put("rows", ROWS);
         o.put("cols", COLS);
         o.put("version", BuildConfig.VERSION_NAME);
+        if (auth != null) o.put("auth", auth);
         return o;
     }
 
@@ -203,6 +238,13 @@ public class DeckActivity extends Activity {
                     for (ImageView k : keys) k.setImageBitmap(null);
                     undimKeys();
                 });
+                break;
+            case "pair":
+                pairing.save(msg);
+                discovery.start();
+                break;
+            case "unpaired":
+                Log.d(TAG, "computer rejected our pairing");
                 break;
             case "image": {
                 int pos = msg.optInt("pos", -1);
