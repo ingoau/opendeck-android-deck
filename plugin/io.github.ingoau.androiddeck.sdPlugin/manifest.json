@@ -1,0 +1,21 @@
+{
+  "UUID": "io.github.ingoau.androiddeck",
+  "Name": "Android Deck",
+  "Description": "Use an Android device running the Android Deck app as a stream controller, connected over USB.",
+  "Author": "ingoau",
+  "Version": "0.1.0",
+  "Icon": "icons/icon",
+  "Category": "Android Deck",
+  "CategoryIcon": "icons/icon",
+  "CodePath": "plugin.js",
+  "OS": [
+    { "Platform": "mac", "MinimumVersion": "10.15" },
+    { "Platform": "windows", "MinimumVersion": "10" },
+    { "Platform": "linux" }
+  ],
+  "Nodejs": { "Version": "22" },
+  "Software": { "MinimumVersion": "6.0" },
+  "SDKVersion": 2,
+  "DeviceNamespace": "AD",
+  "Actions": []
+}
