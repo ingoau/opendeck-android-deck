@@ -26,6 +26,10 @@ The plugin is an OpenDeck *device plugin* with the `AD` device namespace. OpenDe
 2. Off USB, the app looks for `_androiddeck._tcp` over mDNS. The plugin advertises it with `dns-sd` on macOS or `avahi-publish-service` on Linux. The app also tries the addresses it was given.
 3. Every network connection starts with a random challenge. The app answers with `HMAC-SHA256(secret, challenge)`, so the secret never goes over the network. The plugin drops connections that answer wrongly.
 
+### Screen lock
+
+While your computer is locked, the app turns its screen black, sets the backlight to minimum and ignores touches. The plugin also drops key presses while you're locked, so this holds even for an older app. The plugin checks once a second: `ioreg` on macOS, `loginctl`'s `LockedHint` on Linux, and whether `LogonUI.exe` is running on Windows. Only macOS has been tested. Set `ANDROID_DECK_LOCK=0` to turn this off.
+
 ## Requirements
 
 - OpenDeck 2.x
@@ -54,6 +58,7 @@ These environment variables apply to the plugin process:
 | --- | --- | --- |
 | `ANDROID_DECK_PORT` | `28660` | TCP port. The app always uses 28660 for USB, so change both if you change it. |
 | `ANDROID_DECK_NETWORK` | `1` | Set to `0` for USB only: the plugin listens on `127.0.0.1` and doesn't advertise. |
+| `ANDROID_DECK_LOCK` | `1` | Set to `0` to keep the deck usable while the computer is locked. |
 | `ANDROID_DECK_ADB` | `adb` | Path to `adb`. |
 | `ANDROID_DECK_DEBUG` | unset | Log every key press to the plugin log. |
 
