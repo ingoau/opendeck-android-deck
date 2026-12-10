@@ -51,6 +51,9 @@ public class DeckActivity extends Activity {
     private final ImageView[] keys = new ImageView[ROWS * COLS];
     private FrameLayout root;
     private TextView status;
+    private View lockOverlay;
+    private boolean locked;
+    private float brightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
     private volatile boolean running;
     private volatile Socket socket;
     private volatile OutputStream out;
@@ -80,6 +83,13 @@ public class DeckActivity extends Activity {
             keys[i] = key;
             root.addView(key);
         }
+        // Covers the keys (and swallows touches) while the computer is locked.
+        lockOverlay = new View(this);
+        lockOverlay.setBackgroundColor(Color.BLACK);
+        lockOverlay.setClickable(true);
+        lockOverlay.setVisibility(View.GONE);
+        root.addView(lockOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         status = new TextView(this);
         status.setTextColor(0xFFB0B0B0);
         status.setTextSize(14);
@@ -266,15 +276,30 @@ public class DeckActivity extends Activity {
             case "brightness": {
                 float value = Math.max(0.01f, Math.min(1f, msg.optInt("value", 100) / 100f));
                 ui.post(() -> {
-                    WindowManager.LayoutParams p = getWindow().getAttributes();
-                    p.screenBrightness = value;
-                    getWindow().setAttributes(p);
+                    brightness = value;
+                    applyBrightness();
+                });
+                break;
+            }
+            case "lock": {
+                boolean value = msg.optBoolean("locked");
+                ui.post(() -> {
+                    locked = value;
+                    lockOverlay.setVisibility(value ? View.VISIBLE : View.GONE);
+                    applyBrightness();
                 });
                 break;
             }
             default:
                 break; // ping and unknown messages
         }
+    }
+
+    /** Backlight off while locked, otherwise OpenDeck's brightness (or the system's). */
+    private void applyBrightness() {
+        WindowManager.LayoutParams p = getWindow().getAttributes();
+        p.screenBrightness = locked ? 0f : brightness;
+        getWindow().setAttributes(p);
     }
 
     private void send(JSONObject msg) {

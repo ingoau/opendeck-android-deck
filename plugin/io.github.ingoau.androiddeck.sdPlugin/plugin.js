@@ -8,6 +8,8 @@
 //     hand the app a pairing secret plus this computer's addresses.
 //   - Network: the app connects over the LAN and must answer an HMAC challenge with
 //     that secret. The plugin also advertises itself over mDNS (_androiddeck._tcp).
+// While the computer's screen is locked, the app blanks its screen and key presses
+// are ignored.
 
 "use strict";
 
@@ -24,6 +26,8 @@ const ADB = process.env.ANDROID_DECK_ADB || "adb";
 const ADB_POLL_MS = 3000;
 const DEBUG = Boolean(process.env.ANDROID_DECK_DEBUG);
 const SERVICE_TYPE = "_androiddeck._tcp";
+const FOLLOW_LOCK = process.env.ANDROID_DECK_LOCK !== "0";
+const LOCK_POLL_MS = 1000;
 
 const log = (...args) => console.log(new Date().toISOString(), ...args);
 
@@ -136,6 +140,7 @@ class Device {
 		this.columns = clamp(hello.cols, 1, 16, 5);
 		this.images = new Map();
 		this.brightness = null;
+		this.pressed = new Set();
 	}
 
 	send(message) {
@@ -239,15 +244,24 @@ const server = net.createServer((socket) => {
 			device.send({ type: "welcome", device: device.id, transport: trusted ? "usb" : "network" });
 			for (const [pos, image] of device.images) device.send({ type: "image", pos, data: stripDataUri(image) });
 			if (device.brightness != null) device.send({ type: "brightness", value: device.brightness });
+			device.send({ type: "lock", locked: screenLocked });
 			device.register();
 			return;
 		}
 		if (!device) return;
 		const position = Number(message.pos);
 		if (!Number.isInteger(position) || position < 0 || position >= device.rows * device.columns) return;
-		if (DEBUG) log(`${device.id} ${message.type} ${position}`);
-		if (message.type === "down") sendToOpenDeck({ event: "keyDown", payload: { device: device.id, position } });
-		else if (message.type === "up") sendToOpenDeck({ event: "keyUp", payload: { device: device.id, position } });
+		if (DEBUG) log(`${device.id} ${message.type} ${position}${screenLocked ? " (locked)" : ""}`);
+		if (message.type === "down") {
+			// Ignored while the computer is locked, even if the app didn't blank itself.
+			if (screenLocked || device.pressed.has(position)) return;
+			device.pressed.add(position);
+			sendToOpenDeck({ event: "keyDown", payload: { device: device.id, position } });
+		} else if (message.type === "up") {
+			// Releases always go through for keys that went down, so nothing stays held.
+			if (!device.pressed.delete(position)) return;
+			sendToOpenDeck({ event: "keyUp", payload: { device: device.id, position } });
+		}
 	}
 
 	socket.on("close", () => {
@@ -274,6 +288,43 @@ server.listen(PORT, HOST, () => {
 setInterval(() => {
 	for (const device of devices.values()) device.send({ type: "ping" });
 }, 5000);
+
+// ---- Screen lock -------------------------------------------------------------
+
+let screenLocked = false;
+
+/** Resolves to true/false, or null if the lock state can't be read on this OS. */
+function readScreenLocked() {
+	return new Promise((resolve) => {
+		const run = (file, argv, parse) =>
+			execFile(file, argv, { timeout: 3000, windowsHide: true }, (error, stdout) => resolve(error ? null : parse(stdout)));
+		switch (process.platform) {
+			case "darwin":
+				// The console session gets CGSSessionScreenIsLocked while the lock screen is up.
+				return run("ioreg", ["-n", "Root", "-d1", "-a"], (out) => /<key>CGSSessionScreenIsLocked<\/key>\s*<true\/>/.test(out));
+			case "linux":
+				return run("loginctl", ["show-session", process.env.XDG_SESSION_ID || "auto", "-p", "LockedHint", "--value"], (out) =>
+					out.trim() === "yes" ? true : out.trim() === "no" ? false : null);
+			case "win32":
+				// LogonUI runs while the lock screen is shown.
+				return run("tasklist", ["/FI", "IMAGENAME eq LogonUI.exe", "/NH"], (out) => /LogonUI\.exe/i.test(out));
+			default:
+				return resolve(null);
+		}
+	});
+}
+
+(async function lockLoop() {
+	if (!FOLLOW_LOCK) return;
+	const locked = await readScreenLocked();
+	if (locked == null) return log("Can't read the screen lock state on this system; screen lock won't be followed");
+	if (locked !== screenLocked) {
+		screenLocked = locked;
+		log(locked ? "Computer locked: blanking devices" : "Computer unlocked");
+		for (const device of devices.values()) device.send({ type: "lock", locked });
+	}
+	setTimeout(lockLoop, process.platform === "win32" ? 2000 : LOCK_POLL_MS);
+})();
 
 // ---- mDNS advertisement ----------------------------------------------------
 
