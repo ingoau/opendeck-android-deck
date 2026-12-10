@@ -28,7 +28,7 @@ The plugin is an OpenDeck *device plugin* with the `AD` device namespace. OpenDe
 
 ### Screen lock
 
-While your computer is locked, the app turns its screen black, sets the backlight to minimum and ignores touches. The plugin also drops key presses while you're locked, so this holds even for an older app. The plugin checks once a second: `ioreg` on macOS, `loginctl`'s `LockedHint` on Linux, and whether `LogonUI.exe` is running on Windows. Only macOS has been tested. Set `ANDROID_DECK_LOCK=0` to turn this off.
+While your computer is locked, the app turns its screen black, sets the backlight to minimum and ignores touches. The plugin also drops key presses while you're locked, so this holds even for an older app. The plugin checks once a second: `ioreg` on macOS, `loginctl`'s `LockedHint` on Linux, and whether `LogonUI.exe` is running on Windows. Linux and Windows are untested. Set `ANDROID_DECK_LOCK=0` to turn this off.
 
 ## Requirements
 
